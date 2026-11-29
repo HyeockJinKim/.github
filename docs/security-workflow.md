@@ -49,7 +49,9 @@ Before making the check required, run it once on a branch and handle the existin
 | `merge_group` | `merge_group.base_sha` to `head_sha` | |
 | `push` | `before` to `after` | A new branch, or a `before` that is not in the clone, compares against `origin/<default branch>` |
 | `workflow_dispatch`, `schedule` | none | Every enabled job runs on the whole tree. `secrets` scans the full history. `deps` fails on any vulnerability in the lockfiles |
-| `pull_request_target` | | Rejected. It would run with the base repository's secrets next to PR content |
+| `pull_request_target` and other pull request events (`pull_request_review`, ...) | | Rejected. They would run with the base repository's secrets next to PR content |
+
+If base and head are the same commit (for example a force push to the default branch), the run falls back to the full checks like `workflow_dispatch`.
 
 ## Jobs
 
@@ -80,7 +82,7 @@ Auto-detected lockfiles for `deps`: `package-lock.json`, `npm-shrinkwrap.json`, 
 | `lockfiles` | string | empty | Newline or comma separated lockfile paths for `deps`. Empty means auto-detect |
 | `exclude-paths` | string | empty | Newline or comma separated path prefixes skipped by every job (secret scan allowlist, lockfile and `go.mod` filters) |
 | `go-private` | string | `github.com/lablup/*` | `GOPRIVATE` and `GONOSUMDB` pattern, applied when `go-private-token` is set |
-| `runs-on` | string | `ubuntu-latest` | Runner label. Ubuntu x64 only: the `changes` job fails on other architectures. The jobs expect `git`, `curl`, `jq` and Node.js (for `js-audit`) |
+| `runs-on` | string | `ubuntu-latest` | Runner label. Ubuntu x64 only: the `changes` job fails on other architectures. The jobs expect `git`, `curl`, `jq` (checked) and Node.js (for `js-audit`). Changed paths must be valid UTF-8 |
 
 | Secret | Required | Description |
 |---|---|---|
@@ -108,4 +110,6 @@ Ignore rules are read from the base of a pull request, so a PR cannot silence it
 
 Every `uses:` action is pinned to a commit SHA. Every downloaded CLI is pinned to a version and a sha256: gitleaks, zizmor, osv-scanner, cargo-audit, pnpm and yarn. govulncheck is the exception: it has no release binaries, so it is installed with `go install` at a pinned version and verified by the Go checksum database. To update a tool, change the version and sha256 together in `security.yml`.
 
-`js-audit` ignores user npm config and Yarn's `yarnPath`, and pins the registry on the command line, because the PR controls `.npmrc` and `.yarnrc`.
+`js-audit` copies each lockfile and its `package.json` (without the `pnpm` section) into a fresh directory and audits there, so `.npmrc`, `.yarnrc`, `pnpm-workspace.yaml` and `.pnpmfile.cjs` of the PR are not read. It also ignores user npm config and Yarn's `yarnPath`, and pins the registry on the command line. pnpm workspaces are audited from the lockfile and root `package.json` only.
+
+Private Go modules: the `go-private-token` secret reaches git only through the environment of the govulncheck step (`GIT_CONFIG_*`), not a config file.

@@ -77,6 +77,10 @@ jobs:
             echo "::error::The security checks download x86_64 binaries; use an Ubuntu x64 runner (runs-on input)."
             exit 1
           fi
+          if ! command -v jq > /dev/null; then
+            echo "::error::jq is required on the runner."
+            exit 1
+          fi
 
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,7 +133,22 @@ jobs:
               fi
               has_base=true
               ;;
+            *)
+              if [ -n "$PR_HEAD" ]; then
+                echo "::error::Event $EVENT_NAME carries a pull request but is not supported. Use pull_request."
+                exit 1
+              fi
+              ;;
           esac
+
+          # A force push to the default branch can leave base == head: nothing to
+          # compare, so fall back to checking the whole tree and history.
+          if [ "$has_base" = true ] && [ "$base" = "$head" ]; then
+            echo "::notice::Base equals head; running full checks."
+            has_base=false
+            base=""
+            head=""
+          fi
 
           if [ "$has_base" = true ]; then
             for sha in "$base" "$head"; do
@@ -138,9 +157,14 @@ jobs:
                 exit 1
               fi
             done
-            git -c core.quotePath=false diff -z --name-only --diff-filter=ACMRT "$base...$head" > "$RUNNER_TEMP/changed.lst"
+            # --no-renames: rename detection would fetch blobs in the blob:none clone.
+            git -c core.quotePath=false diff -z --no-renames --name-only --diff-filter=ACMRT "$base...$head" > "$RUNNER_TEMP/changed.lst"
           else
             git -c core.quotePath=false ls-files -z > "$RUNNER_TEMP/changed.lst"
+          fi
+          if ! iconv -f UTF-8 -t UTF-8 < "$RUNNER_TEMP/changed.lst" > /dev/null 2>&1; then
+            echo "::error::A changed path is not valid UTF-8."
+            exit 1
           fi
 
           excludes="$(printf '%s\n' "$EXCLUDE_PATHS" | tr ',' '\n')"
@@ -443,31 +467,46 @@ jobs:
           if [ "$HAS_BASE" = true ]; then
             while IFS= read -r -d '' f; do
               [ "${f##*/}" = osv-scanner.toml ] || continue
+              # Unlink first: a symlink would make the write below follow it.
+              rm -f -- "$f"
               if git cat-file -e "$BASE_SHA:$f" 2> /dev/null; then
                 git show "$BASE_SHA:$f" > "$f"
-              else
-                rm -f -- "$f"
               fi
             done < <(git -c core.quotePath=false ls-files -z)
           fi
 
-          # scan <dir> <result file>: scans the listed lockfiles that exist in <dir>.
+          # scan <dir> <result file> <strict>: scans the listed lockfiles in <dir>.
+          # strict (head): a missing file or "no packages" (exit 128) is an error.
+          # Not strict (base): files the base lacks are skipped.
           scan() {
-            local dir="$1" result="$2" f rc=0
+            local dir="$1" result="$2" strict="$3" f rc=0
             local -a args=()
             while IFS= read -r -d '' f; do
               if [ -f "$dir/$f" ]; then
                 args+=(-L "$f")
+              elif [ "$strict" = true ]; then
+                echo "::error::Lockfile $f is listed but missing."
+                return 1
               fi
             done < <(jq -j '.[] + "\u0000"' <<< "$FILES_JSON")
             if [ "${#args[@]}" -eq 0 ]; then
+              if [ "$strict" = true ]; then
+                echo "::error::No lockfiles to scan."
+                return 1
+              fi
               echo '{"results":[]}' > "$result"
               return 0
             fi
             (cd "$dir" && "$osv" scan source --format json --output-file "$result" "${args[@]}") || rc=$?
             case "$rc" in
               0 | 1) ;;
-              128) echo '{"results":[]}' > "$result" ;;
+              128)
+                if [ "$strict" = true ]; then
+                  echo "::error::osv-scanner found no packages in the listed lockfiles."
+                  return 1
+                fi
+                echo '{"results":[]}' > "$result"
+                ;;
               *)
                 echo "::error::osv-scanner failed with exit code $rc"
                 return 1
@@ -484,13 +523,13 @@ jobs:
           }
 
           head_dir="$GITHUB_WORKSPACE"
-          scan "$head_dir" "$out/head.json"
+          scan "$head_dir" "$out/head.json" true
           keys "$head_dir" "$out/head.json" | sort -u > "$out/head.keys"
 
           if [ "$HAS_BASE" = true ]; then
             base_dir="$RUNNER_TEMP/base"
             git worktree add --detach "$base_dir" "$BASE_SHA" > /dev/null
-            scan "$base_dir" "$out/base.json"
+            scan "$base_dir" "$out/base.json" false
             keys "$base_dir" "$out/base.json" | sort -u > "$out/base.keys"
           else
             : > "$out/base.keys"
@@ -536,32 +575,17 @@ jobs:
           set -euo pipefail
           GOBIN="$RUNNER_TEMP/govulncheck" go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
-      - name: Configure private Go modules
-        env:
-          GO_PRIVATE_TOKEN: ${{ secrets.go-private-token }}
-          GO_PRIVATE: ${{ inputs.go-private }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GO_PRIVATE_TOKEN" ]; then
-            echo "No go-private-token secret; private modules are not available."
-            exit 0
-          fi
-          case "$GO_PRIVATE" in
-            *$'\n'* | *$'\r'*)
-              echo "::error::go-private must be a single line."
-              exit 1
-              ;;
-          esac
-          echo "::add-mask::$GO_PRIVATE_TOKEN"
-          {
-            echo "GOPRIVATE=$GO_PRIVATE"
-            echo "GONOSUMDB=$GO_PRIVATE"
-          } >> "$GITHUB_ENV"
-          git config --global "url.https://x-access-token:${GO_PRIVATE_TOKEN}@github.com/.insteadOf" https://github.com/
-
       - name: Run govulncheck
         env:
           GO_DIRS_JSON: ${{ needs.changes.outputs.go_dirs }}
+          # Private modules: the token reaches git only through this step's
+          # environment (GIT_CONFIG_*), never a config file on disk. Without the
+          # secret, GIT_CONFIG_COUNT is 0 and GOPRIVATE stays empty.
+          GOPRIVATE: ${{ secrets.go-private-token != '' && inputs.go-private || '' }}
+          GONOSUMDB: ${{ secrets.go-private-token != '' && inputs.go-private || '' }}
+          GIT_CONFIG_COUNT: ${{ secrets.go-private-token != '' && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.go-private-token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
         run: |
           set -euo pipefail
           failed=0
@@ -611,11 +635,14 @@ jobs:
           # .cargo/audit.toml holds ignore rules. Use the base's copy so a change
           # cannot ignore its own advisories (a new file is removed).
           if [ "$HAS_BASE" = true ]; then
+            # Unlink first: a symlink would make the write below follow it.
+            if [ -L .cargo ]; then
+              rm -f .cargo
+            fi
+            rm -f -- .cargo/audit.toml
             if git cat-file -e "$BASE_SHA:.cargo/audit.toml" 2> /dev/null; then
               mkdir -p .cargo
               git show "$BASE_SHA:.cargo/audit.toml" > .cargo/audit.toml
-            else
-              rm -f .cargo/audit.toml
             fi
           fi
 
@@ -661,11 +688,18 @@ jobs:
       - name: Run audit
         env:
           JS_FILES_JSON: ${{ needs.changes.outputs.js_files }}
-          # The change under test controls .npmrc, .yarnrc and packageManager.
-          # Ignore user config and yarnPath, and pin the registry on the command line.
+          # The change under test controls .npmrc, .yarnrc, pnpm settings and
+          # packageManager. Each audit runs in a fresh directory that holds only
+          # the lockfile and a package.json without the "pnpm" section, so project
+          # config files are never read. User config is disabled, the registry is
+          # pinned on the command line, and npm settings that weaken the audit
+          # are reset.
           YARN_IGNORE_PATH: "1"
           npm_config_userconfig: /dev/null
-          npm_config_globalconfig: /dev/null
+          npm_config_omit: ""
+          npm_config_strict_ssl: "true"
+          npm_config_proxy: ""
+          npm_config_https_proxy: ""
         # Findings of high severity and above fail. Yarn Berry and Bun lockfiles
         # are not audited here (the deps job covers them).
         run: |
@@ -676,19 +710,26 @@ jobs:
             dir="$(dirname "$f")"
             name="${f##*/}"
             echo "::group::audit $f"
+            work="$(mktemp -d)"
+            cp -- "$f" "$work/$name"
+            if [ -f "$dir/package.json" ]; then
+              jq 'del(.pnpm)' "$dir/package.json" > "$work/package.json"
+            else
+              echo '{}' > "$work/package.json"
+            fi
             case "$name" in
               package-lock.json | npm-shrinkwrap.json)
-                (cd "$dir" && npm audit --package-lock-only --audit-level=high --registry=https://registry.npmjs.org/) || failed=1
+                (cd "$work" && npm audit --package-lock-only --include=dev --audit-level=high --registry=https://registry.npmjs.org/) || failed=1
                 ;;
               pnpm-lock.yaml)
-                (cd "$dir" && "$tools/pnpm/pnpm" audit --audit-level high \
+                (cd "$work" && "$tools/pnpm/pnpm" audit --audit-level high --ignore-pnpmfile \
                   --registry=https://registry.npmjs.org/ --config.manage-package-manager-versions=false) || failed=1
                 ;;
               yarn.lock)
                 if grep -q '^__metadata:' "$f"; then
                   echo "::warning file=$f::Yarn Berry lockfile is not audited by js-audit"
                 else
-                  (cd "$dir" && "$(command -v node)" "$tools/yarn.js" audit --level high \
+                  (cd "$work" && "$(command -v node)" "$tools/yarn.js" audit --level high \
                     --no-default-rc --registry https://registry.yarnpkg.com) || failed=1
                 fi
                 ;;
